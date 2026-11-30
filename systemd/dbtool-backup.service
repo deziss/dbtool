@@ -9,6 +9,8 @@ Type=oneshot
 User=root
 # Keep credentials out of the unit: dbtool reads them from the config / env_file.
 Environment=DBTOOL_CONFIG=/etc/dbtool/dbtool.yml
+# Marks this run as scheduled, so email alerts are sent (manual runs stay quiet).
+Environment=DBTOOL_SCHEDULED=1
 ExecStart=/opt/dbtool/dbtool.sh backup all --yes --quiet
 TimeoutStartSec=4h
 Nice=10

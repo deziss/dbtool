@@ -53,6 +53,35 @@ s3:
 notify:
   webhook: ""                       # POST a JSON summary here on failure (optional)
 
+  # Email alerts on success / failure / warnings. Alerts only go out from
+  # cron or systemd by default; a manual run stays quiet (override per run
+  # with --alert / --no-alert). Try it with: dbtool alert-test
+  alerts:
+    enabled: false                  # master switch (also needs at least one address below)
+    on_success: true                # mail when everything dumped cleanly
+    on_failure: true                # mail when a dump or the run itself failed
+    on_warning: true                # mail when the run finished but logged warnings
+    subject_prefix: "[dbtool]"      # mail subject becomes "<prefix> SUCCESS|FAILURE @ host"
+    include_log: 60                 # attach the last N lines of log_file (0 = none)
+    only_scheduled: true            # suppress on manual runs (cron/systemd runs always send)
+
+  emails:
+    from: "backups@example.com"     # default: dbtool@<hostname>
+    to: []                          # one or many: ["ops@example.com", "dba@example.com"]
+    cc: []
+    # bcc: []                       # delivered but not listed in the message headers
+    # reply_to: "dba@example.com"
+
+  smtp:
+    host: ""                        # e.g. smtp.gmail.com — leave empty to use sendmail/msmtp below
+    port: 587
+    security: starttls              # starttls | ssl | none
+    user: ""
+    password_env: SMTP_PASSWORD     # NAME of an env var holding the password (put it in env_file)
+    timeout: 25
+    # sendmail: ""                  # path to sendmail/msmtp used when smtp.host is empty
+                                    # (auto-detected from PATH when alerts are on and smtp.host is unset)
+
 # --------------------------------------------------------------------------
 #  Sources — what gets backed up
 # --------------------------------------------------------------------------

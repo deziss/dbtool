@@ -46,7 +46,9 @@ alongside it. Use dbtool for portable copies, migrations and drills.
    reason why it doesn't need one.
 4. Run `dbtool test --deep`. It must pass: the server is reachable, the backup user has the
    right privileges, the client version matches the server, and every database dumps.
-5. Enable the systemd timer and `notify:`, so a failed backup alerts someone.
+5. Enable the systemd timer and `notify:`, so a failed backup alerts someone. Set up
+   `notify.alerts`/`notify.emails` (email, cron-only by default) and/or `notify.webhook`,
+   then confirm with `dbtool alert-test`.
 
 ### What every backup run does (automatically)
 

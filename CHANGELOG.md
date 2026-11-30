@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.5.0
+
+- **Email alerts.** `backup` runs can mail a SUCCESS / FAILURE / WARNING summary to one or
+  many addresses: `notify.alerts` + `notify.emails` + `notify.smtp` (or a local
+  `sendmail`/`msmtp`). Customization: per-status switches, `subject_prefix`, `from`/`cc`/`bcc`/
+  `reply_to`, `include_log` lines of the log in the body. Sending goes through a stdlib-only
+  Python mailer — no new dependencies, no curl.
+  - **Cron only:** with `only_scheduled: true` (the default) a manual run never mails. dbtool
+    detects cron/anacron/at parents and `dbtool.*.service|timer` systemd units, or you set
+    `DBTOOL_SCHEDULED=1`. `--alert` / `--no-alert` (or `DBTOOL_ALERT=always|never`) override
+    per run; `dbtool alert-test [address...]` sends a test mail immediately.
+  - A scheduled run that is killed or crashes before reporting itself alerts FAILURE from the
+    EXIT trap, so a timeout-killed job is not silently lost.
+  - Passwords stay out of the config: `smtp.password_env` names an env var (e.g. from
+    `env_file`). Alerts are best-effort — a broken SMTP never fails a backup.
+  - Flat config keys (`emails_to`, `alerts_enabled`, …) still work. `notify.webhook` unchanged.
+
 ## 1.4.1
 
 - `compare --sample` failed under gawk with a UTF-8 locale (`Invalid collation character`).

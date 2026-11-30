@@ -35,7 +35,29 @@
   },
 
   "notify": {
-    "webhook": ""
+    "webhook": "",
+    "alerts": {
+      "enabled": false,
+      "on_success": true,
+      "on_failure": true,
+      "on_warning": true,
+      "subject_prefix": "[dbtool]",
+      "include_log": 60,
+      "only_scheduled": true
+    },
+    "emails": {
+      "from": "backups@example.com",
+      "to": ["ops@example.com"],
+      "cc": []
+    },
+    "smtp": {
+      "host": "",
+      "port": 587,
+      "security": "starttls",
+      "user": "",
+      "password_env": "SMTP_PASSWORD",
+      "timeout": 25
+    }
   },
 
   "databases": [

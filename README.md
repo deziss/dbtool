@@ -66,7 +66,8 @@ git tag -a v1.4.0 -m "dbtool v1.4.0" && git push origin v1.4.0
 Requirements: `bash` 4+, `python3` (stdlib only — PyYAML is used if present, otherwise a
 built-in YAML subset parser handles the config), and either native `psql`/`pg_dump`/`mysql`/
 `mysqldump` or a usable `docker`. Optional: `zstd` or `pigz`, `mc`/`aws` for off-box copies,
-`curl` for the failure webhook. GNU `find`/`date` assumed (any normal Linux distro).
+`curl` for the failure webhook, `python3` smtplib (stdlib) or a local `sendmail`/`msmtp` for
+email alerts. GNU `find`/`date` assumed (any normal Linux distro).
 
 The config is found in this order: `-c FILE` → `$DBTOOL_CONFIG` → `./dbtool.yml|.yaml|.json`
 → next to the script → `/etc/dbtool/dbtool.yml|.yaml|.json`.
@@ -236,6 +237,63 @@ Without `--deep` the first five lines still run; `--deep` adds a real `--schema-
 dump of each database through the same client the backup would use. It exits non-zero
 if any check fails, so it works as a cron guard or a post-deploy gate.
 
+## Email alerts
+
+`backup` runs can email you a summary when they succeed, fail, or finish with warnings —
+your SMTP relay or Gmail, one address or many.
+
+```yaml
+notify:
+  alerts:
+    enabled: true
+    on_success: true          # all three switches are optional; they default to true
+    on_failure: true
+    on_warning: true          # the run "succeeded" but logged warnings along the way
+    subject_prefix: "[prod-db]"
+    include_log: 60           # last N lines of log_file in the body
+    only_scheduled: true      # manual runs stay silent (the default)
+  emails:
+    from: "backups@example.com"          # defaults to dbtool@<hostname>
+    to: [ops@example.com, dba@example.com]   # a list, or one comma-separated string
+    cc: []
+  smtp:
+    host: smtp.gmail.com
+    port: 587
+    security: starttls                    # starttls | ssl | none
+    user: bot@example.com
+    password_env: SMTP_PASSWORD           # name of an env var — never the password itself
+    # sendmail: /usr/sbin/sendmail        # leave smtp.host empty to use sendmail/msmtp instead
+```
+
+The legacy flat form still works (`emails_to`, `alerts_enabled`, `alert_emails`, …), so an
+existing config doesn't have to be rewritten.
+
+**Manual runs don't mail.** With `only_scheduled: true` (default) alerts fire only when
+dbtool can see it is running from cron/anacron/at, a `dbtool.*.service|timer` systemd unit,
+or when `DBTOOL_SCHEDULED=1` is set. Overrides:
+
+* `--alert` — force the alert even in this manual run; `--no-alert` — never send.
+* `DBTOOL_ALERT=only-scheduled|always|never` — same three modes as an env var.
+* A crash or Ctrl-C of a scheduled `backup` still alerts: the EXIT trap mails `FAILURE`
+  with the log tail, so a killed-on-timeout job isn't silently lost.
+
+What lands in the mail: status line, database/count/destination/failure details, duration
+and the backup-directory size, everything `warn`/`err` logged (from a separate alert log —
+it survives even if `log_file` is unset), and the last `include_log` lines of `log_file`.
+Success, failure and warning mails differ in subject:
+`[prod-db] SUCCESS @ host` / `FAILURE` / `WARNING`.
+
+Alerts switch on as soon as at least one recipient is configured (set
+`alerts.enabled: false` explicitly to keep them off otherwise). Test the plumbing with:
+
+```bash
+dbtool alert-test                    # sends a TEST ALERT using the config
+dbtool alert-test me@example.com     # ...to these addresses instead, ignoring all gates
+```
+
+Alerts are best-effort: a broken/absent SMTP just logs a warning, never fails a
+backup. Alert state (the warning log, the mailer script) lives inside `backup_dir/.run/`.
+
 ## Roles and grants
 
 A per-database dump contains no roles, no cluster-level grants and no tablespaces, so restoring
@@ -388,11 +446,14 @@ journalctl -u dbtool-backup.service -f
 cron:
 
 ```cron
-0 2 * * * DBTOOL_CONFIG=/etc/dbtool/dbtool.yml /opt/dbtool/dbtool.sh backup all -y -q >> /var/log/dbtool-cron.log 2>&1
+0 2 * * * DBTOOL_CONFIG=/etc/dbtool/dbtool.yml DBTOOL_SCHEDULED=1 /opt/dbtool/dbtool.sh backup all -y -q >> /var/log/dbtool-cron.log 2>&1
 ```
 
 `-y` matters in both cases: without it a `--drop` prompt would block forever. `-q` keeps
 output to warnings and errors so cron only mails you when something is wrong.
+`DBTOOL_SCHEDULED=1` is optional for cron (dbtool detects the cron parent by itself) but
+makes it explicit — and setting it for any run means "treat this as a scheduled run", so
+even a manual invocation fires alerts. The systemd unit in `systemd/` sets it too.
 
 ## Notes on the choices
 

@@ -16,6 +16,10 @@ Quick reference first; the longer cases follow below it.
 | `checksum MISMATCH … refusing to restore it` | The dump changed after it was written (disk/copy damage, or edited). Use another dump; `dbtool verify FILE` to confirm. |
 | Restore is slow | Custom/directory dumps restore with `-j <jobs>`; raise `jobs` in `defaults` or on the target entry. (`--search-path` restores are single-stream.) |
 | `zstd not installed — falling back to gzip` | Install `zstd`, or set `compression: gzip` to silence it. |
+| No alert email from a manual run | Intended: alerts are cron/systemd-only (`only_scheduled: true`). Run `dbtool alert-test`, add `--alert`, or set `DBTOOL_SCHEDULED=1`. |
+| `alert not sent: no email transport configured` | Set `notify.smtp.host` (with `password_env` for the password) or install/expose a local `sendmail`/`msmtp`. |
+| `smtp password env var 'X' is not set` | `smtp.password_env` names a variable; export it (usually via `env_file`) with that exact name. |
+| `alert failed (…)` in the log/backup output | The mail itself failed (auth, TLS, relay). Address and status are in the message; backups still succeed. `dbtool alert-test` reproduces it on demand. |
 
 ## Restore fails: function does not exist during inlining
 

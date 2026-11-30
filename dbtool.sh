@@ -7,7 +7,8 @@
 #              can be handled from one box.
 # Usage:       ./dbtool.sh <command> [options]     (run with -h for full help)
 # Prereqs:     bash 4+, python3, and either native pg/mysql clients or docker.
-#              Optional: zstd or pigz, mc or aws (off-box copy), curl (webhook).
+#              Optional: zstd or pigz, mc or aws (off-box copy), curl (webhook),
+#              python smtplib or a local sendmail/msmtp (email alerts).
 #
 # Copyright (C) 2026 Anshu Kushwaha
 #
@@ -23,7 +24,7 @@
 #
 set -Eeuo pipefail
 
-readonly DBTOOL_VERSION="1.4.1"
+readonly DBTOOL_VERSION="1.5.0"
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # The file itself, with symlinks resolved: /usr/local/bin/dbtool is normally a
@@ -234,6 +235,102 @@ def emit(name, value):
     else:
         print('%s=%s' % (name, q(value)))
 
+# ---------- notify: (webhook + email alerts) ----------
+# The notify section may be written flat or nested, and a recipient list may be
+# one address, a comma-separated string, or a YAML list. Normalise all of that
+# here so the shell only ever sees canonical NOTIFY_* names with known shapes.
+def _get(node, path):
+    if not isinstance(node, dict):
+        return None, False
+    if path in node:
+        return node[path], True
+    cur = node
+    for part in path.split('.'):
+        if not isinstance(cur, dict) or part not in cur:
+            return None, False
+        cur = cur[part]
+    return cur, True
+
+def notify_flat(node):
+    node = node if isinstance(node, dict) else {}
+
+    def g(paths, default=None):
+        for p in (paths if isinstance(paths, tuple) else (paths,)):
+            v, found = _get(node, p)
+            if found and v is not None and v != '':
+                return v
+        return default
+
+    def addrs(v):
+        if v is None:
+            return []
+        items = v if isinstance(v, (list, tuple)) else [v]
+        out = []
+        for item in items:
+            out += [x.strip() for x in str(item).replace(';', ',').split(',') if x.strip()]
+        return out
+
+    def boolean(v, default):
+        if v is None or v == '':
+            return default
+        s = str(v).strip().lower()
+        if s in ('1', 'true', 'yes', 'on'):
+            return 'true'
+        if s in ('0', 'false', 'no', 'off'):
+            return 'false'
+        return default
+
+    def integer(v, default):
+        if v is None or v == '':
+            return default
+        try:
+            return int(str(v).strip())
+        except ValueError:
+            print('dbtool: warning: notify: expected a number, got %r (using %s)' % (v, default),
+                  file=sys.stderr)
+            return default
+
+    to = addrs(g(('emails.to', 'emails_to', 'email_to', 'mail_to', 'emails', 'email',
+                  'to', 'recipients', 'alert_emails')))
+    out = {}
+    out['WEBHOOK'] = g(('notify.webhook', 'webhook', 'webhook_url'), '')
+    out['ALERTS_ENABLED'] = boolean(g(('alerts.enabled', 'alerts_enabled', 'enabled',
+                                       'alerts_on', 'mail_enabled')),
+                                    # a recipient list is intent enough to turn alerts on
+                                    'true' if to else 'false')
+    out['ALERTS_ON_SUCCESS'] = boolean(g(('alerts.on_success', 'alerts.success',
+                                          'on_success', 'mail_on_success')), 'true')
+    out['ALERTS_ON_FAILURE'] = boolean(g(('alerts.on_failure', 'alerts.failure',
+                                          'on_failure', 'mail_on_failure')), 'true')
+    out['ALERTS_ON_WARNING'] = boolean(g(('alerts.on_warning', 'alerts.warning', 'alerts.warn',
+                                          'on_warning', 'mail_on_warning')), 'true')
+    out['ALERTS_SUBJECT_PREFIX'] = str(g(('alerts.subject_prefix', 'subject_prefix'), '[dbtool]'))
+    out['ALERTS_INCLUDE_LOG'] = integer(g(('alerts.include_log', 'include_log')), 60)
+    out['ALERTS_ONLY_SCHEDULED'] = boolean(g(('alerts.only_scheduled', 'only_scheduled')), 'true')
+    out['EMAILS_TO'] = to
+    out['EMAILS_CC'] = addrs(g(('emails.cc', 'email_cc', 'cc')))
+    out['EMAILS_BCC'] = addrs(g(('emails.bcc', 'email_bcc', 'bcc')))
+    out['EMAILS_FROM'] = str(g(('emails.from', 'email_from', 'from', 'sender'), ''))
+    out['EMAILS_REPLY_TO'] = str(g(('emails.reply_to', 'email_reply_to', 'reply_to'), ''))
+    out['SMTP_HOST'] = str(g(('smtp.host', 'smtp_host', 'email_host'), ''))
+    out['SMTP_PORT'] = integer(g(('smtp.port', 'smtp_port', 'email_port')), 587)
+    sec = str(g(('smtp.security', 'smtp_security', 'smtp_tls'), '')).strip().lower()
+    if sec in ('true', 'yes', 'on'):
+        sec = 'starttls'
+    if sec not in ('starttls', 'ssl', 'none', ''):
+        print('dbtool: warning: notify.smtp.security: unknown value %r (using starttls)' % sec,
+              file=sys.stderr)
+        sec = ''
+    out['SMTP_SECURITY'] = sec
+    out['SMTP_USER'] = str(g(('smtp.user', 'smtp_user', 'email_user', 'username'), ''))
+    # Prefer an env-var name over a literal password in the config file.
+    out['SMTP_PASSWORD_ENV'] = str(g(('smtp.password_env', 'smtp_password_env',
+                                      'smtp.pass_env', 'email_password_env'), ''))
+    out['SMTP_PASSWORD'] = str(g(('smtp.password', 'smtp_password', 'email_password'), ''))
+    out['SMTP_TIMEOUT'] = integer(g(('smtp.timeout', 'smtp_timeout')), 25)
+    out['SENDMAIL'] = str(g(('sendmail', 'smtp.sendmail', 'mta'), ''))
+    return out
+
 # ---------- engine / url ----------
 def norm_engine(e):
     if not e:
@@ -385,11 +482,14 @@ def main():
     if envf:
         for p in ([envf] if isinstance(envf, str) else envf):
             load_env_file(os.path.expanduser(expand(p)))
-    if mode in ('defaults', 's3', 'notify'):
-        key = {'defaults': 'defaults', 's3': 's3', 'notify': 'notify'}[mode]
+    if mode in ('defaults', 's3'):
+        key = {'defaults': 'defaults', 's3': 's3'}[mode]
         node = cfg.get(key) or (cfg.get('remote') if mode == 's3' else None) or {}
         for k, v in deep_expand(node).items():
             emit(sys.argv[3] + k.upper(), v)
+    elif mode == 'notify':
+        for k, v in notify_flat(deep_expand(cfg.get('notify') or {})).items():
+            emit(sys.argv[3] + k, v)
     elif mode == 'names':
         for n in entry_names(cfg, sys.argv[3]):
             print(n)
@@ -402,6 +502,147 @@ def main():
 
 main()
 PYEOF
+
+# The mailer is deliberately stdlib-only (no pip installs on a prod box) and is
+# driven entirely through DBTOOL_MAIL_* environment variables plus the message
+# body on stdin, so the shell never puts a password on a command line.
+read -r -d '' DBTOOL_MAIL_PY <<'MAILPYEOF' || true
+import os
+import shutil
+import smtplib
+import subprocess
+import sys
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
+
+
+def env(name, default=''):
+    v = os.environ.get(name)
+    return v.strip() if v else default
+
+
+def lst(name):
+    out = []
+    for item in os.environ.get(name, '').replace(';', ',').split(','):
+        item = item.strip()
+        if item and item not in out:
+            out.append(item)
+    return out
+
+
+def fail(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def build_message(to, cc, subject, body, hostname):
+    frm = env('DBTOOL_MAIL_FROM') or 'dbtool@%s' % hostname
+    msg = EmailMessage()
+    msg['From'] = frm
+    reply = env('DBTOOL_MAIL_REPLY_TO')
+    if reply:
+        msg['Reply-To'] = reply
+    if to:
+        msg['To'] = ', '.join(to)
+    if cc:
+        msg['Cc'] = ', '.join(cc)
+    # Bcc recipients receive the message but are deliberately not listed in a header.
+    msg['Subject'] = subject or 'dbtool report'
+    msg['Date'] = formatdate(localtime=True)
+    msg['Message-ID'] = make_msgid(domain=hostname)
+    msg['X-Mailer'] = 'dbtool'
+    msg['Auto-Submitted'] = 'auto-generated'
+    msg.set_content(body if body.strip() else '(no output)\n')
+    return frm, msg
+
+
+def send_via_smtp(msg, frm, rcpts, timeout):
+    host = env('DBTOOL_MAIL_SMTP_HOST')
+    try:
+        port = int(env('DBTOOL_MAIL_SMTP_PORT', '587'))
+    except ValueError:
+        return 'smtp.port: not a number: %r' % env('DBTOOL_MAIL_SMTP_PORT')
+    sec = env('DBTOOL_MAIL_SMTP_SECURITY', 'starttls')
+    user = env('DBTOOL_MAIL_SMTP_USER')
+    pw = os.environ.get('DBTOOL_MAIL_SMTP_PASSWORD', '')
+    try:
+        if sec == 'ssl':
+            server = smtplib.SMTP_SSL(host, port, timeout=timeout)
+        else:
+            server = smtplib.SMTP(host, port, timeout=timeout)
+            if sec == 'starttls':
+                server.starttls()
+        try:
+            if user:
+                server.login(user, pw)
+            server.send_message(msg, from_addr=frm, to_addrs=rcpts)
+        finally:
+            try:
+                server.quit()
+            except Exception:
+                pass
+    except Exception as exc:
+        return 'smtp %s:%s: %s' % (host, port, exc)
+    return ''
+
+
+def find_sendmail():
+    configured = env('DBTOOL_MAIL_SENDMAIL')
+    if configured:
+        return configured if os.path.isfile(configured) and os.access(configured, os.X_OK) else ''
+    for cand in ('sendmail', 'msmtp'):
+        w = shutil.which(cand)
+        if w:
+            return w
+    for cand in ('/usr/sbin/sendmail', '/usr/bin/sendmail'):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return ''
+
+
+def send_via_sendmail(msg, frm, rcpts, timeout, binary):
+    try:
+        r = subprocess.run([binary, '-oem', '-f', frm] + list(rcpts),
+                           input=msg.as_string().encode('utf-8', 'replace'),
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 'sendmail %s: %s' % (binary, exc)
+    if r.returncode != 0:
+        return 'sendmail %s exited %d: %s' % (binary, r.returncode,
+                                              r.stdout.decode('utf-8', 'replace').strip()[:400])
+    return ''
+
+
+def main():
+    body = sys.stdin.read()
+    to, cc, bcc = lst('DBTOOL_MAIL_TO'), lst('DBTOOL_MAIL_CC'), lst('DBTOOL_MAIL_BCC')
+    rcpts = to + cc + bcc
+    if not rcpts:
+        fail('no recipients')
+    hostname = env('DBTOOL_MAIL_HOSTNAME') or os.uname().nodename
+    frm, msg = build_message(to, cc, env('DBTOOL_MAIL_SUBJECT', 'dbtool report'), body, hostname)
+    try:
+        timeout = float(env('DBTOOL_MAIL_SMTP_TIMEOUT', '25'))
+    except ValueError:
+        timeout = 25.0
+
+    if env('DBTOOL_MAIL_SMTP_HOST'):
+        err = send_via_smtp(msg, frm, rcpts, timeout)
+        if err:
+            fail(err)
+        print('smtp:%s' % env('DBTOOL_MAIL_SMTP_HOST'))
+    else:
+        binary = find_sendmail()
+        if not binary:
+            fail('no mail transport: set notify.smtp.host or install sendmail/msmtp')
+        err = send_via_sendmail(msg, frm, rcpts, timeout, binary)
+        if err:
+            fail(err)
+        print('sendmail:%s' % binary)
+
+
+main()
+MAILPYEOF
 
 # ===========================================================================
 #  Globals / defaults
@@ -451,11 +692,27 @@ PY="$RUNDIR/cfg.py"
 PG_ERR_FILE="$RUNDIR/pg.lasterr"
 MY_ERR_FILE="$RUNDIR/my.lasterr"
 MY_CNF="$RUNDIR/my.cnf"
+MAILPY="$RUNDIR/mail.py"
+ALERT_LOG="$RUNDIR/alert.log"
 declare -a DOCKER_EXTRA=()
 declare -a CLEAN_PATHS=()
 
+# Email alert state. Mode: auto (config + schedule detection), force (--alert
+# or DBTOOL_ALERT=always), never (--no-alert / DBTOOL_ALERT=never).
+ALERT_MODE=auto
+ALERT_ON=false           # final decision: does this run send mail? set by alert_init
+ALERT_SCHEDULED=false
+ALERT_FIRED=false
+_ALERT_RUN=""            # set to 'backup' by main() so the exit trap can report a crash
+RAW_ARGS=""
+
 cleanup() {
+    local rc=$?
     ${SNAP_ON:-false} && pg_snapshot_close
+    # a run that died before cmd_backup could report itself still deserves its alert
+    if [[ ${_ALERT_RUN:-} == backup && $ALERT_FIRED != true && $rc -ne 0 ]]; then
+        alert_send failure "run aborted (exit $rc)" "" || true
+    fi
     rm -rf "$RUNDIR" 2>/dev/null || true
     local p
     for p in ${CLEAN_PATHS[@]+"${CLEAN_PATHS[@]}"}; do
@@ -476,10 +733,12 @@ else C_R=''; C_G=''; C_Y=''; C_B=''; C_0=''; fi
 
 _ts() { date '+%Y-%m-%d %H:%M:%S'; }
 _write_log() { [[ -n $CFG_LOG_FILE ]] && printf '[%s] %s\n' "$(_ts)" "$1" >>"$CFG_LOG_FILE" 2>/dev/null || true; }
+# collect the run's warnings/errors so the alert email can quote them
+_record() { [[ -n $RUNDIR && -d $RUNDIR ]] && printf '[%s] %s: %s\n' "$(_ts)" "$1" "$2" >>"$ALERT_LOG" 2>/dev/null || true; }
 log()  { $QUIET || printf '%s[%s]%s %s\n' "$C_B" "$(_ts)" "$C_0" "$*"; _write_log "$*"; }
 ok()   { $QUIET || printf '%s[%s] OK%s %s\n' "$C_G" "$(_ts)" "$C_0" "$*"; _write_log "OK: $*"; }
-warn() { printf '%s[%s] WARN%s %s\n' "$C_Y" "$(_ts)" "$C_0" "$*" >&2; _write_log "WARN: $*"; }
-err()  { printf '%s[%s] ERROR%s %s\n' "$C_R" "$(_ts)" "$C_0" "$*" >&2; _write_log "ERROR: $*"; }
+warn() { printf '%s[%s] WARN%s %s\n' "$C_Y" "$(_ts)" "$C_0" "$*" >&2; _write_log "WARN: $*"; _record WARN "$*"; }
+err()  { printf '%s[%s] ERROR%s %s\n' "$C_R" "$(_ts)" "$C_0" "$*" >&2; _write_log "ERROR: $*"; _record ERROR "$*"; }
 die()  { err "$*"; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 gv()   { eval "printf '%s' \"\${$1-}\""; }
@@ -541,6 +800,7 @@ load_config() {
         v="$(gv "CFG_$k")"
         [[ -z $v ]] || (( $(to_bytes "$v") >= 0 )) || die "defaults.${k,,}: '$v' is not a size (use e.g. 500M, 20G, 1T)"
     done
+    alert_init
 }
 
 # A nightly timer and a manual run must not dump or prune the same directory at
@@ -950,6 +1210,175 @@ notify_failure() {
 }
 
 # ===========================================================================
+#  Email alerts (SMTP or sendmail, via the embedded python mailer)
+# ===========================================================================
+# Rules:
+#  * alerts fire only when notify.alerts.enabled and recipients exist
+#  * a manual (interactive) run never sends; cron/systemd runs do. The schedule
+#    is detected from DBTOOL_SCHEDULED=1, a systemd-invoked process or our own
+#    wrapper cron line; --alert / --no-alert / DBTOOL_ALERT override.
+#  * success, failure and warning mails are enabled independently
+#  * sending never changes the exit code of the backup itself
+
+_is_true() { [[ ${1:-false} == true ]]; }
+
+_join_list() {  # _join_list <array name without ->  -> prints comma-joined
+    local -n arr=$1
+    printf '%s' "${arr[*]-}"
+}
+
+_log_tail() {  # _log_tail <file> <max lines>
+    [[ -f $1 && -r $1 ]] || return 0
+    tail -n "$2" "$1" 2>/dev/null || true
+}
+
+detect_schedule() {  # true when this process was started by cron/systemd, not by a human
+    [[ ${DBTOOL_SCHEDULED:-0} == 1 ]] && return 0              # set in the cron line / systemd unit
+    # a systemd unit we ship shows up in our own cgroup; a shell in VS Code etc. never does
+    grep -Eq '(^|/)dbtool[^/]*\.(service|timer)(/|$)' /proc/self/cgroup 2>/dev/null && return 0
+    # walk the process tree: cron may have exec'd sh -c 'dbtool ...'
+    local pid=$$ c stat rest
+    while [[ $pid =~ ^[0-9]+$ && $pid -gt 1 ]]; do
+        read -r c <"/proc/$pid/comm" 2>/dev/null || break
+        case $c in cron|crond|anacron|atd|busybox) return 0 ;; esac
+        read -r stat <"/proc/$pid/stat" 2>/dev/null || break
+        stat=${stat##*) }                   # comm may contain spaces/parens; 'state ppid ...' follows it
+        read -r _ rest <<<"$stat"
+        pid=${rest%% *}
+    done
+    return 1
+}
+
+alert_init() {  # called at the end of load_config; computes the send mode
+    if [[ ${NOTIFY_ALERTS_ENABLED:-false} != true ]] || ((${#NOTIFY_EMAILS_TO[@]} == 0)); then
+        ALERT_ON=false
+        return 0
+    fi
+    local mode=$ALERT_MODE
+    # an explicit --alert / --no-alert flag (ALERT_MODE) wins; then DBTOOL_ALERT
+    if [[ $mode == auto && -n ${DBTOOL_ALERT:-} ]]; then
+        case $DBTOOL_ALERT in
+            always|1|true) mode=force ;;
+            never|0|false) mode=never ;;
+            auto)          ;;
+            *) die "invalid DBTOOL_ALERT '$DBTOOL_ALERT' (use: always, never, auto)" ;;
+        esac
+    fi
+    ALERT_SCHEDULED=false
+    detect_schedule && ALERT_SCHEDULED=true
+    case $mode in
+        force) ALERT_ON=true ;;
+        never) ALERT_ON=false ;;
+        *)
+            if _is_true "$NOTIFY_ALERTS_ONLY_SCHEDULED" && ! $ALERT_SCHEDULED; then
+                ALERT_ON=false
+                if (( ${BASH_SUBSHELL:-0} == 0 )) && [[ -t 1 || -t 2 ]]; then
+                    log "alert suppressed: manual run (alerts only send from cron/systemd; use --alert to override)"
+                fi
+            else
+                ALERT_ON=true
+            fi
+            ;;
+    esac
+    return 0
+}
+
+alert_send() {  # alert_send <success|failure|warning|test> [detail] [extra body]
+    local status=$1 detail=${2-} extra=${3-} label
+    ALERT_FIRED=true
+    case $status in
+        success) label=SUCCESS ;;
+        failure) label=FAILURE ;;
+        warning) label=WARNING ;;
+        test)    label="TEST ALERT" ;;
+        *) warn "alert: unknown status '$status'"; return 1 ;;
+    esac
+    [[ $status == test || $ALERT_ON == true ]] || return 0
+    case $status in
+        success) _is_true "$NOTIFY_ALERTS_ON_SUCCESS" || return 0 ;;
+        failure) _is_true "$NOTIFY_ALERTS_ON_FAILURE" || return 0 ;;
+        warning) _is_true "$NOTIFY_ALERTS_ON_WARNING" || return 0 ;;
+    esac
+    local to cc bcc from reply_to transport password
+    to=$(_join_list NOTIFY_EMAILS_TO)
+    cc=$(_join_list NOTIFY_EMAILS_CC)
+    bcc=$(_join_list NOTIFY_EMAILS_BCC)
+    [[ -n $to || -n $cc || -n $bcc ]] || { warn "alert enabled but no recipients configured"; return 1; }
+    from=${NOTIFY_EMAILS_FROM:-}
+    reply_to=${NOTIFY_EMAILS_REPLY_TO:-}
+    password=${NOTIFY_SMTP_PASSWORD:-}
+    if [[ -z $password && -n ${NOTIFY_SMTP_PASSWORD_ENV:-} ]]; then
+        password=${!NOTIFY_SMTP_PASSWORD_ENV:-}
+        [[ -n $password ]] || warn "smtp password env var '$NOTIFY_SMTP_PASSWORD_ENV' is not set"
+    fi
+    transport=${NOTIFY_SENDMAIL:-}
+    case $transport in true|yes|1) transport=sendmail ;;
+                      false|no|0) transport= ;;
+    esac
+    if [[ -z ${NOTIFY_SMTP_HOST:-} && -z $transport ]]; then
+        case $status in
+            test) die "no email transport configured: set notify.smtp.host (or notify.smtp.sendmail) before running alert-test" ;;
+            *) warn "alert not sent: no email transport configured (notify.smtp.host / notify.smtp.sendmail)"; return 0 ;;
+        esac
+    fi
+    local subj subject_prefix
+    subject_prefix=${NOTIFY_ALERTS_SUBJECT_PREFIX:-}
+    subj="${subject_prefix:+$subject_prefix }dbtool ${label} @ $(hostname)"
+
+    local body
+    body=$(
+        printf 'dbtool %s\n\n' "$label"
+        printf '  host      : %s\n' "$(hostname)"
+        printf '  tool      : dbtool %s\n' "$DBTOOL_VERSION"
+        printf '  when      : %s\n' "$(_ts)"
+        printf '  command   : dbtool %s\n' "${RAW_ARGS:-run}"
+        printf '  config    : %s\n' "${CONFIG:-}"
+        printf '  schedule  : %s\n\n' "$($ALERT_SCHEDULED && echo yes || echo 'no (manual run or forced with --alert)')"
+        if [[ -n $detail ]]; then
+            printf 'detail\n------\n%s\n\n' "$detail"
+        fi
+        if [[ -n $extra ]]; then
+            printf '%s\n\n' "$extra"
+        elif [[ -s $ALERT_LOG ]]; then
+            printf 'warnings and errors this run\n--------------------------\n%s\n\n' "$(_log_tail "$ALERT_LOG" 50)"
+        fi
+        local n=${NOTIFY_ALERTS_INCLUDE_LOG:-0}
+        if [[ $n =~ ^[0-9]+$ ]] && (( n > 0 )); then
+            printf 'last %s log lines (%s)\n------------------------\n%s\n' \
+                "$n" "${CFG_LOG_FILE:-not configured}" "$(_log_tail "${CFG_LOG_FILE:-/nonexistent}" "$n")"
+        fi
+        printf -- '-- \nsent by dbtool %s from %s\n' "$DBTOOL_VERSION" "$(hostname)"
+    )
+
+    local out rc=0
+    printf '%s' "$DBTOOL_MAIL_PY" >"$MAILPY"
+    out=$(
+        DBTOOL_MAIL_TO=$to \
+        DBTOOL_MAIL_CC=$cc \
+        DBTOOL_MAIL_BCC=$bcc \
+        DBTOOL_MAIL_FROM=$from \
+        DBTOOL_MAIL_REPLY_TO=$reply_to \
+        DBTOOL_MAIL_SUBJECT=$subj \
+        DBTOOL_MAIL_HOSTNAME=$(hostname) \
+        DBTOOL_MAIL_SMTP_HOST=${NOTIFY_SMTP_HOST:-} \
+        DBTOOL_MAIL_SMTP_PORT=${NOTIFY_SMTP_PORT:-587} \
+        DBTOOL_MAIL_SMTP_SECURITY=${NOTIFY_SMTP_SECURITY:-starttls} \
+        DBTOOL_MAIL_SMTP_USER=${NOTIFY_SMTP_USER:-} \
+        DBTOOL_MAIL_SMTP_PASSWORD=$password \
+        DBTOOL_MAIL_SMTP_TIMEOUT=${NOTIFY_SMTP_TIMEOUT:-25} \
+        DBTOOL_MAIL_SENDMAIL=$transport \
+        python3 "$MAILPY" <<<"$body" 2>&1
+    ) || rc=$?
+    if (( rc == 0 )); then
+        ok "alert ${status} sent (${out:-ok}) to ${to}${cc:+, cc ${cc}}${bcc:+, bcc hidden}"
+    else
+        err "could not send ${status} alert: ${out:-unknown error}"
+        return 1
+    fi
+}
+
+
+# ===========================================================================
 #  Dump argument builders
 # ===========================================================================
 build_pg_dump_args() {  # populates DUMPARGS
@@ -1271,6 +1700,17 @@ cmd_backup() {
     fi
     prune_backups
     log "summary: ${okc} succeeded, ${failed} failed, $((SECONDS - t0))s total"
+    local status=success detail
+    if (( failed > 0 )); then
+        status=failure
+        detail="${okc} succeeded, ${failed} failed in $((SECONDS - t0))s.  Failed entries are listed under 'warnings and errors' below."
+    elif [[ -s $ALERT_LOG ]]; then
+        status=warning
+        detail="everything completed in $((SECONDS - t0))s, but the run raised warnings or errors (see below)."
+    else
+        detail="all ${okc} database backup(s) completed in $((SECONDS - t0))s with no warnings."
+    fi
+    alert_send "$status" "$detail" || true
     if (( failed > 0 )); then notify_failure "$failed database backup(s) failed on $(hostname)"; return 1; fi
 }
 
@@ -2825,6 +3265,24 @@ covered_by_config() {  # covered_by_config <host> <port> <db>  -> entry name, or
     printf ''
 }
 
+cmd_alert_test() {
+    # explicit addresses on the command line override the config recipients
+    if (( $# )); then
+        local joined
+        joined=$(IFS=,; printf '%s' "$*")
+        IFS=',; ' read -r -a NOTIFY_EMAILS_TO <<<"$joined"
+    fi
+    local rc=0
+    alert_send test "This is a test alert from dbtool ${DBTOOL_VERSION}.  If you received it, your notify: email settings work and cron runs will be able to reach you.
+
+recipients   : ${NOTIFY_EMAILS_TO[*]-}${NOTIFY_EMAILS_CC:+, cc: ${NOTIFY_EMAILS_CC[*]}}${NOTIFY_EMAILS_BCC:+, bcc: (hidden)}
+transport    : ${NOTIFY_SMTP_HOST:-${NOTIFY_SENDMAIL:-none}}
+alerts       : enabled=${NOTIFY_ALERTS_ENABLED:-false} success=${NOTIFY_ALERTS_ON_SUCCESS:-true} failure=${NOTIFY_ALERTS_ON_FAILURE:-true} warning=${NOTIFY_ALERTS_ON_WARNING:-true}
+manual runs  : ${NOTIFY_ALERTS_ONLY_SCHEDULED:-true} (only_scheduled: alerts otherwise only go out from cron/systemd)" || rc=$?
+    (( rc == 0 )) && ok "test alert delivered — check the inbox (and the spam folder)"
+    return $rc
+}
+
 cmd_discover() {
     local url="" target="all" rc=0
     while (( $# )); do
@@ -2967,6 +3425,8 @@ COMMANDS
   test [--deep]                  Connectivity, maintenance-db access, privileges,
                                  client/server compatibility; --deep proves every
                                  database really dumps (schema-only trial run)
+  alert-test [address...]        Send a test email alert right now (ignores the
+                                 manual-run rule; overrides notify.emails.to)
   parse-url URL [PREFIX]         Print shell vars parsed from a DATABASE_URL
 
 GLOBAL OPTIONS
@@ -2975,6 +3435,8 @@ GLOBAL OPTIONS
   -y, --yes           Assume yes for destructive prompts (required in cron)
   -q, --quiet         Only warnings and errors
       --no-upload     Skip the off-box copy for this run
+      --alert         Send the email alert even from a manual run
+      --no-alert      Never send the email alert for this run
   -h, --help          This help
   -V, --version       Print version
 
@@ -2998,6 +3460,7 @@ EOF
 main() {
     local -a rest=()
     local cmd=""
+    RAW_ARGS="$*"
     while (( $# )); do
         case "$1" in
             -c|--config)  CONFIG="$2"; shift 2 ;;
@@ -3005,6 +3468,8 @@ main() {
             -y|--yes)     ASSUME_YES=true; shift ;;
             -q|--quiet)   QUIET=true; shift ;;
             --no-upload)  NO_UPLOAD=true; shift ;;
+            --alert)      ALERT_MODE=force; shift ;;
+            --no-alert)   ALERT_MODE=never; shift ;;
             -h|--help)    usage; exit 0 ;;
             -V|--version) echo "$DBTOOL_VERSION"; exit 0 ;;
             -*)           if [[ -n $cmd ]]; then rest+=("$1"); shift
@@ -3020,6 +3485,9 @@ main() {
     if [[ $cmd == self-update || $cmd == selfupdate || $cmd == update ]]; then
         cmd_self_update ${rest[@]+"${rest[@]}"}; exit $?
     fi
+    # set before load_config so alert_init (and the EXIT trap) know what is running;
+    # a conditional list must not be the last statement here, hence the explicit if
+    if [[ $cmd == backup ]]; then _ALERT_RUN=backup; fi
     load_config
     case "$cmd" in
         backup)  acquire_lock; cmd_backup ${rest[@]+"${rest[@]}"} ;;
@@ -3033,6 +3501,7 @@ main() {
         discover) cmd_discover ${rest[@]+"${rest[@]}"} ;;
         compare) cmd_compare ${rest[@]+"${rest[@]}"} ;;
         drill)   cmd_drill ${rest[@]+"${rest[@]}"} ;;
+        alert-test|alert_test) cmd_alert_test ${rest[@]+"${rest[@]}"} ;;
         *) die "unknown command: $cmd (see -h)" ;;
     esac
 }
