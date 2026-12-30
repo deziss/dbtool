@@ -546,10 +546,22 @@ mcp:
 DBTOOL_MCP_KEY=<openssl rand -hex 32>
 ```
 
-Then `dbtool mcp`. `sudo ./install.sh --systemd` installs `dbtool-mcp.service` (running as the
-unprivileged `dbtool` account it creates) but does not enable it: grant that account read access to
-`backup_dir`, then `sudo systemctl enable --now dbtool-mcp`. A key shorter than 32 characters, or an
-unknown `mcp:` setting, stops the start.
+Then `dbtool mcp`. It refuses to run as root unless you pass `--allow-root`.
+
+`sudo ./install.sh --mcp` is the opt-in for the unit. It does three things and prints each one:
+
+- creates the `dbtool` system account (no login shell, no home) if it does not exist;
+- gives that account read access to the config file (`dbtool.yml`, `.yaml` or `.json`) and to
+  `dbtool.env`, with an ACL (`setfacl`) that traverses `/etc/dbtool`. The owner, group and mode of
+  those files do not change; the ACL adds the `dbtool` account as a reader, so one more account can
+  read the key than before. Without `setfacl` (package `acl`) the step stops;
+- installs `dbtool-mcp.service` (User=dbtool) and a drop-in pointing it at the config it found.
+
+It never enables the unit. The account does not get access to `backup_dir` from the installer: grant it
+yourself (for example `setfacl -R -m u:dbtool:rX /backup/db`), and give it the clients it needs for
+dumps. Then `sudo systemctl enable --now dbtool-mcp`. A key shorter than 32 characters, or an unknown
+`mcp:` setting, stops the start. Without `--mcp`, `install.sh --systemd` no longer touches the config's
+owner or mode, and creates no account.
 
 | Tool | Kind | What it does |
 |---|---|---|
@@ -559,11 +571,14 @@ unknown `mcp:` setting, stops the start.
 | `check_setup` | read | `dbtool test`: client tools, connections, privileges (contacts the servers) |
 | `get_version` | read | version of the installed script |
 | `get_job_status` | read | the latest background action: running, succeeded, failed, output end |
-| `backup_database` | write | dump one configured database, in the background (only with `writes: true`) |
-| `verify_backup` | write | verify the newest dump of one database, in the background |
+| `backup_database` | write, destructive | dump one configured entry (all its databases, for an `all_databases` entry), in the background (only with `writes: true`). The run also applies the retention policy, as the nightly run does: older dumps beyond it are deleted |
+| `verify_backup` | write | verify the newest dump of one entry (for an `all_databases` entry, the newest of its databases); the answer names the file |
 
-Restore, migrate, drill, prune, self-update and any path from the caller are not offered. Database
-names must be configured names; `verify_backup` takes the newest dump of that label from `backup_dir`.
+Restore, migrate, drill, prune, self-update and any path from the caller are not offered. Entry names
+must be configured names. An `all_databases` entry's dumps are labelled `<entry>_<db>`; `get_status`
+reports each of its databases, and `list_backups` and `verify_backup` take the entry name. A dump belongs
+to an entry by its label and the database its own record names, so an entry whose name is a prefix of
+another is never mixed up with it. Incomplete dumps (no `meta.json`) never count.
 Only one write runs at a time.
 
 Connect with curl (the key stays in your shell):
@@ -581,9 +596,13 @@ Requests from a browser origin other than the server's own get 403, bodies are l
 wrong or missing key gets 401. Keep the port on localhost or behind a TLS proxy: the key travels in
 every request.
 
-`self-update` installs `mcp_server.py` next to the script, checked against the release's `SHA256SUMS`,
-and refuses the whole update if that file is missing. An install from before the release that adds MCP
-has no `mcp_server.py` until you run `sudo dbtool self-update` or `sudo ./install.sh`.
+`self-update` checks the script and `mcp_server.py` against the release's `SHA256SUMS` and refuses the
+whole update if either is missing from it. It also fetches `mcp_server.py` when the script is already
+current but the file is missing; `dbtool self-update --check` reports that case (exit 10).
+
+Upgrading from 1.5.0: the old updater swaps only the script. Run `sudo dbtool self-update` twice: the
+first run installs the new script, the second fetches `mcp_server.py`. Or re-run the checkout's
+`sudo ./install.sh`, which installs both.
 
 ## Security
 

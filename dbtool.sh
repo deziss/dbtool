@@ -513,7 +513,29 @@ def backup_dir_of(cfg):
     d = (cfg.get('defaults') or {}).get('backup_dir') or '/var/backups/dbtool'
     return os.path.expanduser(expand(str(d)))
 
-def list_backups(cfg, label=''):
+def database_entries(cfg):
+    """name -> (all_databases, configured database) for every enabled entry under databases:."""
+    out = {}
+    for e in (cfg.get('databases') or []):
+        if isinstance(e, dict) and e.get('name') and e.get('enabled', True) is not False:
+            out[str(e['name'])] = (bool(e.get('all_databases', False)), str(e.get('database') or ''))
+    return out
+
+def owners_of(row, entries):
+    """The entries a dump belongs to. A single-database entry owns the dumps labelled with its name.
+    An all_databases entry owns <entry>_<db>, where db is the database the dump's own record names,
+    so an entry whose name is a prefix of another entry's name is never mixed up with it."""
+    label, db, out = row.get('label') or '', row.get('database') or '', []
+    for name, (all_flag, cfg_db) in entries.items():
+        if label == name and not all_flag:
+            if not cfg_db or not db or db == cfg_db:
+                out.append(name)
+        elif all_flag and db and label == name + '_' + db:
+            out.append(name)
+    return out
+
+def list_backups(cfg):
+    """Every complete dump in backup_dir (one record per dump), newest first."""
     bdir = backup_dir_of(cfg)
     try:
         names = sorted(os.listdir(bdir))
@@ -531,18 +553,18 @@ def list_backups(cfg, label=''):
         f = meta.get('file')
         if not isinstance(f, str) or f != os.path.basename(f) or not os.path.isfile(os.path.join(bdir, f)):
             continue
-        if label and meta.get('label') != label:
-            continue
-        out.append({'file': f, 'label': meta.get('label'), 'engine': meta.get('engine'),
-                    'format': meta.get('format'), 'created_at': meta.get('created_at'),
+        src = str(meta.get('source') or '')
+        out.append({'file': f, 'label': meta.get('label'), 'database': src.rsplit('/', 1)[-1] if '/' in src else '',
+                    'engine': meta.get('engine'), 'format': meta.get('format'), 'created_at': meta.get('created_at'),
                     'size_bytes': meta.get('size_bytes'), 'server_version': meta.get('server_version')})
     out.sort(key=lambda r: str(r.get('created_at') or ''), reverse=True)
     return out
 
-def latest_dump(cfg, label):
-    rows = list_backups(cfg, label)
+def latest_dump(cfg, entry):
+    entries = database_entries(cfg)
+    rows = [r for r in list_backups(cfg) if entry in owners_of(r, entries)]
     if not rows:
-        raise SystemExit('no backup of %s yet' % label)
+        raise SystemExit('no backup of %s yet' % entry)
     return os.path.join(backup_dir_of(cfg), rows[0]['file'])
 
 def main():
@@ -569,7 +591,17 @@ def main():
         print(mcp_key(cfg))
         return
     if mode == 'backups':
-        print(json.dumps(list_backups(cfg, sys.argv[3] if len(sys.argv) > 3 else ''), indent=1))
+        entries = database_entries(cfg)
+        rows = list_backups(cfg)
+        for r in rows:
+            r['owners'] = owners_of(r, entries)
+        if len(sys.argv) > 3 and sys.argv[3]:
+            rows = [r for r in rows if sys.argv[3] in r['owners']]
+        print(json.dumps(rows, indent=1))
+        return
+    if mode == 'entries':
+        print(json.dumps([{'name': n, 'all_databases': a, 'database': d}
+                          for n, (a, d) in database_entries(cfg).items()], indent=1))
         return
     if mode == 'latest':
         print(latest_dump(cfg, sys.argv[3]))
@@ -3444,8 +3476,25 @@ cmd_self_update() {
         fi
         url="https://raw.githubusercontent.com/${DBTOOL_REPO}/${ref}/dbtool.sh"
     fi
+    # mcp_server.py is a second file of every release, next to the script
+    local mcp_dir mcp_path mcp_url mcp_tmp="$RUNDIR/mcp_server.new" sums="$RUNDIR/SHA256SUMS" checked=false
+    mcp_dir="$(dirname "$SCRIPT_PATH")"; mcp_path="$mcp_dir/mcp_server.py"
+    if [[ -n $DBTOOL_UPDATE_URL ]]; then mcp_url="${DBTOOL_UPDATE_URL%/*}/mcp_server.py"
+    elif [[ $ref == main ]]; then mcp_url="https://raw.githubusercontent.com/${DBTOOL_REPO}/main/mcp_server.py"
+    else mcp_url="https://github.com/${DBTOOL_REPO}/releases/download/${ref}/mcp_server.py"; fi
+    if [[ -z $DBTOOL_UPDATE_URL && $ref != main ]]; then
+        curl -fsSL --max-time 30 "https://github.com/${DBTOOL_REPO}/releases/download/${ref}/SHA256SUMS" -o "$sums" \
+            || die "release $ref has no SHA256SUMS — refusing an unverifiable update"
+        checked=true
+    fi
     log "fetching ${ref:+$ref — }$url"
     curl -fsSL --max-time 60 "$url" -o "$tmp" || die "cannot download $url"
+    if $checked; then
+        local want
+        want="$(awk '$2 == "dbtool.sh" || $2 == "*dbtool.sh" {print $1}' "$sums")"
+        [[ -n $want && "$(sha256sum "$tmp" | awk '{print $1}')" == "$want" ]] || die "checksum mismatch for $url — refusing"
+        ok "checksum verified against the release's SHA256SUMS"
+    fi
 
     # Never swap in something that is not a dbtool, and never one that does not
     # parse: this file is what runs every night.
@@ -3455,41 +3504,45 @@ cmd_self_update() {
     [[ -n $newv ]] || die "downloaded file carries no DBTOOL_VERSION — refusing"
     bash -n "$tmp" || die "downloaded file has a syntax error — refusing"
 
+    local same=false companion_missing=false
+    [[ $newv == "$DBTOOL_VERSION" ]] && same=true
+    [[ -f $mcp_path ]] || companion_missing=true
     if ! $force; then
-        if [[ $newv == "$DBTOOL_VERSION" ]]; then
-            ok "already up to date (v$DBTOOL_VERSION)"
-            return 0
-        fi
-        # a remote that is behind this one is not an update — someone pointed
-        # DBTOOL_UPDATE_URL at an older branch, or a release was rolled back
-        local newest
-        newest="$(printf '%s\n%s\n' "$newv" "$DBTOOL_VERSION" | sort -V | tail -1)"
-        if [[ $newest == "$DBTOOL_VERSION" ]]; then
-            ok "installed v$DBTOOL_VERSION is newer than v$newv at $url — nothing to do (--force to install it anyway)"
-            return 0
+        # the script is current but its mcp_server.py is missing (an install from before MCP): fetch only that
+        if $same && ! $companion_missing; then ok "already up to date (v$DBTOOL_VERSION)"; return 0; fi
+        if ! $same; then
+            # a remote that is behind this one is not an update — someone pointed
+            # DBTOOL_UPDATE_URL at an older branch, or a release was rolled back
+            local newest
+            newest="$(printf '%s\n%s\n' "$newv" "$DBTOOL_VERSION" | sort -V | tail -1)"
+            if [[ $newest == "$DBTOOL_VERSION" ]]; then
+                ok "installed v$DBTOOL_VERSION is newer than v$newv at $url — nothing to do (--force to install it anyway)"
+                return 0
+            fi
         fi
     fi
+    if $check_only; then
+        if $same; then warn "mcp_server.py is missing beside $SCRIPT_PATH: run: sudo $SCRIPT_NAME self-update"; return 10; fi
+        log "installed v$DBTOOL_VERSION — available v$newv"
+        warn "update available: v$DBTOOL_VERSION -> v$newv (run: $SCRIPT_NAME self-update)"; return 10
+    fi
     log "installed v$DBTOOL_VERSION — available v$newv"
-    $check_only && { warn "update available: v$DBTOOL_VERSION -> v$newv (run: $SCRIPT_NAME self-update)"; return 10; }
     $DRY_RUN && { ok "dry-run: would replace $SCRIPT_PATH with v$newv"; return 0; }
-
-    # mcp_server.py ships next to the script: fetch and check it before anything is swapped
-    local mcp_tmp="$RUNDIR/mcp_server.new" mcp_url mcp_dir
-    mcp_dir="$(dirname "$SCRIPT_PATH")"
-    if [[ -n $DBTOOL_UPDATE_URL ]]; then mcp_url="${DBTOOL_UPDATE_URL%/*}/mcp_server.py"
-    elif [[ $ref == main ]]; then mcp_url="https://raw.githubusercontent.com/${DBTOOL_REPO}/main/mcp_server.py"
-    else mcp_url="https://github.com/${DBTOOL_REPO}/releases/download/${ref}/mcp_server.py"; fi
+    # fetch and check mcp_server.py before anything is swapped
     curl -fsSL --max-time 60 "$mcp_url" -o "$mcp_tmp" || die "cannot download $mcp_url (the release has no mcp_server.py) — refusing a partial update"
-    if [[ -z $DBTOOL_UPDATE_URL && $ref != main ]]; then
-        local sums="$RUNDIR/SHA256SUMS" want_mcp
-        curl -fsSL --max-time 30 "https://github.com/${DBTOOL_REPO}/releases/download/${ref}/SHA256SUMS" -o "$sums" \
-            || die "release $ref has no SHA256SUMS — refusing an unverifiable update"
+    if $checked; then
+        local want_mcp
         want_mcp="$(awk '$2 == "mcp_server.py" || $2 == "*mcp_server.py" {print $1}' "$sums")"
         [[ -n $want_mcp && "$(sha256sum "$mcp_tmp" | awk '{print $1}')" == "$want_mcp" ]] || die "checksum mismatch for mcp_server.py — refusing"
     fi
     python3 -I -c 'import ast,sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' "$mcp_tmp" 2>/dev/null \
         || die "downloaded mcp_server.py does not parse — refusing"
     [[ -w $mcp_dir ]] || die "$mcp_dir is not writable — re-run with sudo"
+    if $same && ! $force; then
+        install -m 0644 "$mcp_tmp" "$mcp_path" || die "could not install $mcp_path"
+        ok "installed mcp_server.py v$DBTOOL_VERSION beside $SCRIPT_PATH (the script was already current)"
+        return 0
+    fi
     [[ -w $SCRIPT_PATH ]] || die "$SCRIPT_PATH is not writable — re-run with sudo"
     local bak="${SCRIPT_PATH}.v${DBTOOL_VERSION}.bak"
     cp -p "$SCRIPT_PATH" "$bak" || die "cannot keep a backup at $bak"
@@ -3497,17 +3550,19 @@ cmd_self_update() {
     cp "$tmp" "${SCRIPT_PATH}.new" && chmod 0755 "${SCRIPT_PATH}.new" \
         && mv -f "${SCRIPT_PATH}.new" "$SCRIPT_PATH" \
         || die "could not install the new version (old one untouched at $SCRIPT_PATH)"
-    install -m 0644 "$mcp_tmp" "$mcp_dir/mcp_server.py" || die "could not install $mcp_dir/mcp_server.py (run: sudo dbtool self-update)"
+    install -m 0644 "$mcp_tmp" "$mcp_path" || die "could not install $mcp_path (run: sudo $SCRIPT_NAME self-update)"
     ok "updated $SCRIPT_PATH: v$DBTOOL_VERSION -> v$newv  (previous kept at $(basename "$bak")); mcp_server.py refreshed"
 }
 
 cmd_mcp() {
     local listen="" port="" server key
+    local allow_root=false
     while (( $# )); do
         case "$1" in
             --listen) listen="${2:?--listen needs an address}"; shift 2 ;;
             --port)   port="${2:?--port needs a number}"; shift 2 ;;
-            *) die "mcp: unknown option $1 (--listen ADDRESS, --port NUMBER)" ;;
+            --allow-root) allow_root=true; shift ;;
+            *) die "mcp: unknown option $1 (--listen ADDRESS, --port NUMBER, --allow-root)" ;;
         esac
     done
     eval "$(cfgpy mcp-settings "$CONFIG")" || exit 1
@@ -3517,6 +3572,7 @@ cmd_mcp() {
     key="$(cfgpy mcp-key "$CONFIG")" || exit 1
     local -a extra=()
     if [[ ${MCP_WRITES:-false} == true ]]; then extra+=(--writes); fi
+    if $allow_root; then extra+=(--allow-root); fi
     rm -rf "$RUNDIR"                       # exec below: the EXIT trap would not clean the run directory
     # the key travels in the environment of the server only, never on its command line
     export DBTOOL_MCP_KEY="$key"
