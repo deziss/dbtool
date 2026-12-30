@@ -400,7 +400,7 @@ class Server(object):
                             'capabilities': {'tools': {'listChanged': False}},
                             'serverInfo': {'name': self.ctx.name + '-mcp', 'version': self.ctx.version},
                             'instructions': 'Read tools always; the tools that change something exist only when the '
-                                            'operator enabled writes. Names are the ones list_config shows.'})
+                                            'operator enabled writes. Use the list and config tools to see the names.'})
         if method == 'ping':
             return ok(mid, {})
         if method == 'tools/list':
