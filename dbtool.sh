@@ -24,7 +24,7 @@
 #
 set -Eeuo pipefail
 
-readonly DBTOOL_VERSION="1.5.0"
+readonly DBTOOL_VERSION="1.6.0"
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # The file itself, with symlinks resolved: /usr/local/bin/dbtool is normally a
