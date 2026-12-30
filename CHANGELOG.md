@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **MCP endpoint** (`dbtool mcp`): read tools (databases and targets, local dumps, per-database health,
+  configuration check, version, background job status) over Streamable HTTP with an API key; backup
+  and verify only with `mcp.writes: true`. Off by default; the key comes from env_file
+  (`mcp.token_env`) or a file (`mcp.token_file`). Optional `dbtool-mcp.service` (user `dbtool`), not
+  enabled by the installer. `mcp_server.py` is installed by `install.sh` and refreshed by
+  `self-update`, which now checks it against the release's `SHA256SUMS`; releases publish that file.
+
 ## 1.5.0
 
 - **Email alerts.** `backup` runs can mail a SUCCESS / FAILURE / WARNING summary to one or
