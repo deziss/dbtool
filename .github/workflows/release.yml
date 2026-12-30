@@ -26,6 +26,9 @@ jobs:
           bash -n install.sh
           ./dbtool.sh --version
           ./dbtool.sh --help > /dev/null
+          python3 tests/test_mcp.py
+      - name: checksums (self-update verifies mcp_server.py against this file)
+        run: sha256sum dbtool.sh install.sh mcp_server.py > SHA256SUMS
 
       - name: release notes from the changelog
         run: |
@@ -47,4 +50,4 @@ jobs:
             --title "$GITHUB_REF_NAME" \
             --notes-file notes.md \
             --latest \
-            dbtool.sh install.sh
+            dbtool.sh install.sh mcp_server.py SHA256SUMS

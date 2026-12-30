@@ -60,6 +60,14 @@
     }
   },
 
+  "mcp": {
+    "enabled": false,
+    "listen": "127.0.0.1",
+    "port": 8766,
+    "token_env": "DBTOOL_MCP_KEY",
+    "token_file": "",
+    "writes": false
+  },
   "databases": [
     {
       "name": "pg_main",

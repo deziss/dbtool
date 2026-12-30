@@ -524,6 +524,86 @@ the containerised client exactly as it is from the host.
 Symptoms, causes and fixes are in [TROUBLESHOOTING.md](TROUBLESHOOTING.md), including
 restores that fail with `function … does not exist … during inlining`.
 
+## MCP (AI hosts over HTTP)
+
+`dbtool mcp` serves the [Model Context Protocol](https://modelcontextprotocol.io) over Streamable
+HTTP (`POST /mcp`, JSON answers, no session), so an agent host can ask about the dumps. It is off until
+you set it up. The server is `mcp_server.py` (standard library only), installed next to `dbtool.sh`.
+
+Switch it on in the config, and put the key in the env file (never on the command line):
+
+```yaml
+mcp:
+  enabled: true              # off by default
+  listen: 127.0.0.1          # keep it on localhost
+  port: 8766
+  token_env: DBTOOL_MCP_KEY  # the variable in env_file holding the key
+  writes: false              # true also allows backup_database and verify_backup
+```
+
+```bash
+# /etc/dbtool/dbtool.env (mode 0600 or 0640): at least 32 characters
+DBTOOL_MCP_KEY=<openssl rand -hex 32>
+```
+
+Then `dbtool mcp`. It refuses to run as root unless you pass `--allow-root`.
+
+`sudo ./install.sh --mcp` is the opt-in for the unit. It does three things and prints each one:
+
+- creates the `dbtool` system account (no login shell, no home) if it does not exist;
+- gives that account read access to the config file (`dbtool.yml`, `.yaml` or `.json`) and to
+  `dbtool.env`, with an ACL (`setfacl`) that traverses `/etc/dbtool`. The owner, group and mode of
+  those files do not change; the ACL adds the `dbtool` account as a reader, so one more account can
+  read the key than before. Without `setfacl` (package `acl`) the step stops;
+- installs `dbtool-mcp.service` (User=dbtool) and a drop-in pointing it at the config it found.
+
+It never enables the unit. The account does not get access to `backup_dir` from the installer: grant it
+yourself (for example `setfacl -R -m u:dbtool:rX /backup/db`), and give it the clients it needs for
+dumps. Then `sudo systemctl enable --now dbtool-mcp`. A key shorter than 32 characters, or an unknown
+`mcp:` setting, stops the start. Without `--mcp`, `install.sh --systemd` no longer touches the config's
+owner or mode, and creates no account.
+
+| Tool | Kind | What it does |
+|---|---|---|
+| `list_config` | read | databases, targets and local backups, credentials masked |
+| `list_backups` | read | dump files with label, engine, size, time; one database (`database`) or all; `limit` |
+| `get_status` | read | for each database: newest local dump and its age in hours |
+| `check_setup` | read | `dbtool test`: client tools, connections, privileges (contacts the servers) |
+| `get_version` | read | version of the installed script |
+| `get_job_status` | read | the latest background action: running, succeeded, failed, output end |
+| `backup_database` | write, destructive | dump one configured entry (all its databases, for an `all_databases` entry), in the background (only with `writes: true`). The run also applies the retention policy, as the nightly run does: older dumps beyond it are deleted |
+| `verify_backup` | write | verify the newest dump of one entry (for an `all_databases` entry, the newest of its databases); the answer names the file |
+
+Restore, migrate, drill, prune, self-update and any path from the caller are not offered. Entry names
+must be configured names. An `all_databases` entry's dumps are labelled `<entry>_<db>`; `get_status`
+reports each of its databases, and `list_backups` and `verify_backup` take the entry name. A dump belongs
+to an entry by its label and the database its own record names, so an entry whose name is a prefix of
+another is never mixed up with it. Incomplete dumps (no `meta.json`) never count.
+Only one write runs at a time.
+
+Connect with curl (the key stays in your shell):
+
+```bash
+K=...   # your key
+curl -s http://127.0.0.1:8766/mcp -H "Authorization: Bearer $K" -H 'Content-Type: application/json' \
+     -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+curl -s http://127.0.0.1:8766/mcp -H "Authorization: Bearer $K" -H 'Content-Type: application/json' \
+     -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_status","arguments":{}}}'
+```
+
+Any MCP client that supports Streamable HTTP and a bearer token works with the same URL and header.
+Requests from a browser origin other than the server's own get 403, bodies are limited to 1 MiB, and a
+wrong or missing key gets 401. Keep the port on localhost or behind a TLS proxy: the key travels in
+every request.
+
+`self-update` checks the script and `mcp_server.py` against the release's `SHA256SUMS` and refuses the
+whole update if either is missing from it. It also fetches `mcp_server.py` when the script is already
+current but the file is missing; `dbtool self-update --check` reports that case (exit 10).
+
+Upgrading from 1.5.0: the old updater swaps only the script. Run `sudo dbtool self-update` twice: the
+first run installs the new script, the second fetches `mcp_server.py`. Or re-run the checkout's
+`sudo ./install.sh`, which installs both.
+
 ## Security
 
 - **Nothing real is committed.** `.gitignore` blocks every live config (`dbtool.yml`,

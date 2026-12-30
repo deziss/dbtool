@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.6.0
+
+2026-12-30
+
+- **MCP endpoint** (`dbtool mcp`): read tools (databases, targets, local dumps, per-entry health,
+  configuration check, version, background job status) over Streamable HTTP with an API key. Off by
+  default: `mcp.enabled: true` and the key (32+ characters) in env_file (`mcp.token_env`) or a file
+  (`mcp.token_file`). Writes only with `mcp.writes: true`: `backup_database` (destructive: its run
+  applies the retention policy, as the nightly run does) and `verify_backup`.
+- **all_databases entries**: `get_status` reports each database of such an entry with its newest dump;
+  `list_backups` and `verify_backup` take the entry name; `verify_backup` names the file it verified.
+  An entry whose name is a prefix of another is never mixed up with it; dumps without `meta.json` never count.
+- **Never as root**: `dbtool mcp` refuses to run as uid 0 unless `--allow-root` is given.
+- **Hardening**: 30-second socket timeout; capped, masked output; at most 4 calls at once (429); a warning
+  for a non-loopback address; a running script is killed on server stop and on job timeout.
+- **install.sh --mcp** (new flag): creates the `dbtool` account, grants it read access to the config and
+  env file by ACL (owner, group and mode unchanged; the account is added as a reader), and installs
+  `dbtool-mcp.service` without enabling it. `--systemd` no longer changes the config's owner or mode and
+  creates no account.
+- **Self-update** verifies the script and `mcp_server.py` against `SHA256SUMS` and fetches
+  `mcp_server.py` when it is missing, also at the same version; `--check` reports that case.
+- Upgrading from 1.5.0: run `sudo dbtool self-update` twice (or re-run the checkout's `install.sh`).
 ## 1.5.0
 
 - **Email alerts.** `backup` runs can mail a SUCCESS / FAILURE / WARNING summary to one or

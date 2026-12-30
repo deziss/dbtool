@@ -53,6 +53,7 @@ jobs:
           PREFIX="$root/opt" BIN="$root/bin/dbtool" CONF="$root/etc" ./install.sh
           grep -q 'MY REAL CONFIG' "$root/etc/dbtool.yml" || { echo "::error::install.sh overwrote dbtool.yml"; exit 1; }
           grep -q 'SECRET=keepme' "$root/etc/dbtool.env" || { echo "::error::install.sh overwrote dbtool.env"; exit 1; }
+          [ -f "$root/opt/mcp_server.py" ] || { echo "::error::install.sh did not install mcp_server.py"; exit 1; }
           echo "install and re-install both clean"
 
       - name: self-update validates what it downloads
@@ -71,7 +72,18 @@ jobs:
           # the same version is a no-op
           DBTOOL_UPDATE_URL="file://$PWD/dbtool.sh" "$root/bin/dbtool" self-update | grep -q 'already up to date'
           [ -x "$root/opt/dbtool.sh" ]
+          # a newer dbtool without its mcp_server.py must not be installed half-way
+          mkdir -p "$RUNNER_TEMP/newer" && sed 's/^readonly DBTOOL_VERSION=.*/readonly DBTOOL_VERSION="9.9.9"/' dbtool.sh > "$RUNNER_TEMP/newer/dbtool.sh"
+          before="$(sha256sum "$root/opt/dbtool.sh" | cut -d' ' -f1)"
+          if DBTOOL_UPDATE_URL="file://$RUNNER_TEMP/newer/dbtool.sh" "$root/bin/dbtool" self-update; then
+            echo "::error::self-update installed a version without mcp_server.py"; exit 1
+          fi
+          [ "$before" = "$(sha256sum "$root/opt/dbtool.sh" | cut -d' ' -f1)" ] || { echo "::error::a refused update changed the script"; exit 1; }
+          cp mcp_server.py "$RUNNER_TEMP/newer/" && DBTOOL_UPDATE_URL="file://$RUNNER_TEMP/newer/dbtool.sh" "$root/bin/dbtool" self-update | grep -q 'mcp_server.py refreshed'
           echo "self-update refuses junk and keeps the installed script"
+
+      - name: MCP server tests (HTTP contract, fixed argument lists, masking, writes off by default)
+        run: python3 tests/test_mcp.py
 
       - name: cli smoke test
         run: |
