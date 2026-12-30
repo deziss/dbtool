@@ -22,6 +22,7 @@ say() { printf '\033[36m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[31mERROR\033[0m %s\n' "$*" >&2; exit 1; }
 
 [[ -f "$SRC/dbtool.sh" ]] || die "run this from a dbtool checkout (no dbtool.sh next to install.sh)"
+[[ -f "$SRC/mcp_server.py" ]] || die "mcp_server.py is missing next to install.sh — refusing an incomplete install"
 bash -n "$SRC/dbtool.sh" || die "dbtool.sh does not parse — refusing to install it"
 
 OLD=""
@@ -30,6 +31,7 @@ NEW="$(sed -n 's/^readonly DBTOOL_VERSION="\([^"]*\)".*/\1/p' "$SRC/dbtool.sh" |
 
 install -d -m 0755 "$PREFIX" "$CONF"
 install -m 0755 "$SRC/dbtool.sh" "$PREFIX/dbtool.sh"
+install -m 0644 "$SRC/mcp_server.py" "$PREFIX/mcp_server.py"     # `dbtool mcp` serves it; self-update refreshes it
 ln -sfn "$PREFIX/dbtool.sh" "$BIN"
 
 # templates are always refreshed; real config and secrets never are
@@ -48,10 +50,20 @@ fi
 if $WITH_SYSTEMD; then
     install -m 0644 "$SRC/systemd/dbtool-backup.service" /etc/systemd/system/dbtool-backup.service
     install -m 0644 "$SRC/systemd/dbtool-backup.timer"   /etc/systemd/system/dbtool-backup.timer
+    # the MCP unit runs as an unprivileged account; it is installed but never enabled here
+    install -m 0644 "$SRC/systemd/dbtool-mcp.service" /etc/systemd/system/dbtool-mcp.service
+    if ! id dbtool >/dev/null 2>&1; then
+        useradd --system --user-group --no-create-home --shell /usr/sbin/nologin --comment "dbtool MCP" dbtool
+        say "created service account dbtool"
+    fi
+    # the account reads the config (and the key in env_file) through the dbtool group, never writes it
+    chown root:dbtool "$CONF" "$CONF/dbtool.yml" "$CONF/dbtool.env"
+    chmod 0750 "$CONF"; chmod 0640 "$CONF/dbtool.yml" "$CONF/dbtool.env"
     systemctl daemon-reload
     systemctl enable --now dbtool-backup.timer
     say "systemd timer enabled — check: systemctl list-timers dbtool-backup.timer"
     say "ReadWritePaths in the unit must match defaults.backup_dir in your config"
+    say "MCP unit installed but NOT enabled: set mcp.enabled and the key first, grant dbtool read access to backup_dir, then: systemctl enable --now dbtool-mcp"
 fi
 
 if [[ -n $OLD && $OLD != "$NEW" ]]; then say "updated dbtool v$OLD -> v$NEW"

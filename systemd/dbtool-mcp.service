@@ -1,0 +1,29 @@
+[Unit]
+Description=dbtool MCP server (HTTP, API key; serves only when mcp.enabled is true)
+Documentation=file:/opt/dbtool/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Installed but not enabled. Runs as the unprivileged "dbtool" account that install.sh --systemd creates;
+# it needs read access to the config and to backup_dir (see README "MCP"). The key is read from env_file.
+User=dbtool
+Group=dbtool
+Environment=DBTOOL_CONFIG=/etc/dbtool/dbtool.yml
+ExecStart=/opt/dbtool/dbtool.sh mcp
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Must match defaults.backup_dir in your config.
+ReadWritePaths=/backup/db
+
+[Install]
+WantedBy=multi-user.target

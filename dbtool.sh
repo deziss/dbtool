@@ -43,7 +43,7 @@ read -r -d '' DBTOOL_CFG_PY <<'PYEOF' || true
 #!/usr/bin/env python3
 # dbtool config/URL parser. Emits shell-evalable assignments.
 # Modes: defaults|s3|notify|names|entry|url
-import sys, os, re, json, urllib.parse
+import sys, os, re, json, shlex, urllib.parse
 
 # ---------- minimal YAML subset parser (used only when PyYAML is absent) ----------
 def _split_flow(s):
@@ -466,6 +466,85 @@ def entry_names(cfg, section):
     return [e.get('name') for e in node
             if isinstance(e, dict) and e.get('name') and e.get('enabled', True) is not False]
 
+# ---------- MCP (mcp: section; the key comes from env_file or a file, never argv) ----------
+MCP_DEFAULTS = {'enabled': False, 'listen': '127.0.0.1', 'port': 8766, 'token_env': 'DBTOOL_MCP_KEY',
+                'token_file': '', 'writes': False}
+
+def mcp_settings(cfg):
+    given = cfg.get('mcp') or {}
+    if not isinstance(given, dict):
+        raise SystemExit('dbtool: mcp must be a mapping')
+    for k in given:
+        if k not in MCP_DEFAULTS:
+            raise SystemExit('dbtool: mcp: unknown setting %r (typo?)' % k)
+    node = dict(MCP_DEFAULTS)
+    node.update(given)
+    port = node['port']
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise SystemExit('dbtool: mcp.port must be a number between 1 and 65535')
+    for k in ('enabled', 'writes'):
+        if not isinstance(node[k], bool):
+            raise SystemExit('dbtool: mcp.%s must be true or false' % k)
+    return {'enabled': 'true' if node['enabled'] else 'false', 'listen': str(node['listen']),
+            'port': str(port), 'writes': 'true' if node['writes'] else 'false'}
+
+def mcp_key(cfg):
+    given = cfg.get('mcp') or {}
+    if given.get('token_file'):
+        path = os.path.expanduser(expand(str(given['token_file'])))
+        try:
+            st = os.stat(path)
+            if st.st_mode & 0o004:
+                raise SystemExit('dbtool: mcp.token_file %s is readable by everybody; chmod 0640 it' % path)
+            with open(path, encoding='utf-8') as fh:
+                val = fh.read().strip()
+        except OSError:
+            raise SystemExit('dbtool: mcp.token_file %s cannot be read' % path)
+    else:
+        name = str(given.get('token_env') or 'DBTOOL_MCP_KEY')
+        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
+            raise SystemExit('dbtool: mcp.token_env must be the NAME of a variable in env_file')
+        val = os.environ.get(name, '').strip()
+    if len(val) < 32:
+        raise SystemExit('dbtool: the API key is missing or shorter than 32 characters (set it in env_file, never on the command line)')
+    return val
+
+def backup_dir_of(cfg):
+    d = (cfg.get('defaults') or {}).get('backup_dir') or '/var/backups/dbtool'
+    return os.path.expanduser(expand(str(d)))
+
+def list_backups(cfg, label=''):
+    bdir = backup_dir_of(cfg)
+    try:
+        names = sorted(os.listdir(bdir))
+    except OSError:
+        return []
+    out = []
+    for n in names:
+        if not n.endswith('.meta.json'):
+            continue
+        try:
+            with open(os.path.join(bdir, n), encoding='utf-8') as fh:
+                meta = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        f = meta.get('file')
+        if not isinstance(f, str) or f != os.path.basename(f) or not os.path.isfile(os.path.join(bdir, f)):
+            continue
+        if label and meta.get('label') != label:
+            continue
+        out.append({'file': f, 'label': meta.get('label'), 'engine': meta.get('engine'),
+                    'format': meta.get('format'), 'created_at': meta.get('created_at'),
+                    'size_bytes': meta.get('size_bytes'), 'server_version': meta.get('server_version')})
+    out.sort(key=lambda r: str(r.get('created_at') or ''), reverse=True)
+    return out
+
+def latest_dump(cfg, label):
+    rows = list_backups(cfg, label)
+    if not rows:
+        raise SystemExit('no backup of %s yet' % label)
+    return os.path.join(backup_dir_of(cfg), rows[0]['file'])
+
 def main():
     mode = sys.argv[1]
     if mode == 'url':
@@ -482,6 +561,19 @@ def main():
     if envf:
         for p in ([envf] if isinstance(envf, str) else envf):
             load_env_file(os.path.expanduser(expand(p)))
+    if mode == 'mcp-settings':
+        for k, v in mcp_settings(cfg).items():
+            print('MCP_%s=%s' % (k.upper(), shlex.quote(v)))
+        return
+    if mode == 'mcp-key':
+        print(mcp_key(cfg))
+        return
+    if mode == 'backups':
+        print(json.dumps(list_backups(cfg, sys.argv[3] if len(sys.argv) > 3 else ''), indent=1))
+        return
+    if mode == 'latest':
+        print(latest_dump(cfg, sys.argv[3]))
+        return
     if mode in ('defaults', 's3'):
         key = {'defaults': 'defaults', 's3': 's3'}[mode]
         node = cfg.get(key) or (cfg.get('remote') if mode == 's3' else None) or {}
@@ -3381,6 +3473,23 @@ cmd_self_update() {
     $check_only && { warn "update available: v$DBTOOL_VERSION -> v$newv (run: $SCRIPT_NAME self-update)"; return 10; }
     $DRY_RUN && { ok "dry-run: would replace $SCRIPT_PATH with v$newv"; return 0; }
 
+    # mcp_server.py ships next to the script: fetch and check it before anything is swapped
+    local mcp_tmp="$RUNDIR/mcp_server.new" mcp_url mcp_dir
+    mcp_dir="$(dirname "$SCRIPT_PATH")"
+    if [[ -n $DBTOOL_UPDATE_URL ]]; then mcp_url="${DBTOOL_UPDATE_URL%/*}/mcp_server.py"
+    elif [[ $ref == main ]]; then mcp_url="https://raw.githubusercontent.com/${DBTOOL_REPO}/main/mcp_server.py"
+    else mcp_url="https://github.com/${DBTOOL_REPO}/releases/download/${ref}/mcp_server.py"; fi
+    curl -fsSL --max-time 60 "$mcp_url" -o "$mcp_tmp" || die "cannot download $mcp_url (the release has no mcp_server.py) — refusing a partial update"
+    if [[ -z $DBTOOL_UPDATE_URL && $ref != main ]]; then
+        local sums="$RUNDIR/SHA256SUMS" want_mcp
+        curl -fsSL --max-time 30 "https://github.com/${DBTOOL_REPO}/releases/download/${ref}/SHA256SUMS" -o "$sums" \
+            || die "release $ref has no SHA256SUMS — refusing an unverifiable update"
+        want_mcp="$(awk '$2 == "mcp_server.py" || $2 == "*mcp_server.py" {print $1}' "$sums")"
+        [[ -n $want_mcp && "$(sha256sum "$mcp_tmp" | awk '{print $1}')" == "$want_mcp" ]] || die "checksum mismatch for mcp_server.py — refusing"
+    fi
+    python3 -I -c 'import ast,sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' "$mcp_tmp" 2>/dev/null \
+        || die "downloaded mcp_server.py does not parse — refusing"
+    [[ -w $mcp_dir ]] || die "$mcp_dir is not writable — re-run with sudo"
     [[ -w $SCRIPT_PATH ]] || die "$SCRIPT_PATH is not writable — re-run with sudo"
     local bak="${SCRIPT_PATH}.v${DBTOOL_VERSION}.bak"
     cp -p "$SCRIPT_PATH" "$bak" || die "cannot keep a backup at $bak"
@@ -3388,7 +3497,32 @@ cmd_self_update() {
     cp "$tmp" "${SCRIPT_PATH}.new" && chmod 0755 "${SCRIPT_PATH}.new" \
         && mv -f "${SCRIPT_PATH}.new" "$SCRIPT_PATH" \
         || die "could not install the new version (old one untouched at $SCRIPT_PATH)"
-    ok "updated $SCRIPT_PATH: v$DBTOOL_VERSION -> v$newv  (previous kept at $(basename "$bak"))"
+    install -m 0644 "$mcp_tmp" "$mcp_dir/mcp_server.py" || die "could not install $mcp_dir/mcp_server.py (run: sudo dbtool self-update)"
+    ok "updated $SCRIPT_PATH: v$DBTOOL_VERSION -> v$newv  (previous kept at $(basename "$bak")); mcp_server.py refreshed"
+}
+
+cmd_mcp() {
+    local listen="" port="" server key
+    while (( $# )); do
+        case "$1" in
+            --listen) listen="${2:?--listen needs an address}"; shift 2 ;;
+            --port)   port="${2:?--port needs a number}"; shift 2 ;;
+            *) die "mcp: unknown option $1 (--listen ADDRESS, --port NUMBER)" ;;
+        esac
+    done
+    eval "$(cfgpy mcp-settings "$CONFIG")" || exit 1
+    [[ ${MCP_ENABLED:-false} == true ]] || die "mcp is off: set mcp.enabled: true in $CONFIG (the key goes in env_file)"
+    server="$(dirname "$SCRIPT_PATH")/mcp_server.py"
+    [[ -f $server ]] || die "$server is missing: run 'sudo dbtool self-update' or 'sudo ./install.sh'"
+    key="$(cfgpy mcp-key "$CONFIG")" || exit 1
+    local -a extra=()
+    if [[ ${MCP_WRITES:-false} == true ]]; then extra+=(--writes); fi
+    rm -rf "$RUNDIR"                       # exec below: the EXIT trap would not clean the run directory
+    # the key travels in the environment of the server only, never on its command line
+    export DBTOOL_MCP_KEY="$key"
+    exec python3 "$server" --name dbtool --version "$DBTOOL_VERSION" --script "$SCRIPT_PATH" \
+        --config "$CONFIG" --key-env DBTOOL_MCP_KEY --listen "${listen:-$MCP_LISTEN}" \
+        --port "${port:-$MCP_PORT}" ${extra[@]+"${extra[@]}"}
 }
 
 usage() {
@@ -3428,6 +3562,8 @@ COMMANDS
   alert-test [address...]        Send a test email alert right now (ignores the
                                  manual-run rule; overrides notify.emails.to)
   parse-url URL [PREFIX]         Print shell vars parsed from a DATABASE_URL
+  mcp [--listen A] [--port N]    Serve read tools (and, with mcp.writes, backup/verify) over HTTP
+                                 with an API key; see README "MCP"
 
 GLOBAL OPTIONS
   -c, --config FILE   Config file (default: ./dbtool.yml, /etc/dbtool/dbtool.yml, \$DBTOOL_CONFIG)
@@ -3480,6 +3616,8 @@ main() {
     [[ -n $cmd ]] || { usage; exit 1; }
 
     if [[ $cmd == parse-url ]]; then cmd_parse_url ${rest[@]+"${rest[@]}"}; exit $?; fi
+    # internal: the config helper, for the MCP server (names, backups, key); not in the usage text
+    if [[ $cmd == _py ]]; then printf '%s\n' "$DBTOOL_CFG_PY" >"$PY"; python3 "$PY" ${rest[@]+"${rest[@]}"}; exit $?; fi
     # deliberately before load_config: a config problem must not stand between
     # you and a fixed version of the tool
     if [[ $cmd == self-update || $cmd == selfupdate || $cmd == update ]]; then
@@ -3502,6 +3640,7 @@ main() {
         compare) cmd_compare ${rest[@]+"${rest[@]}"} ;;
         drill)   cmd_drill ${rest[@]+"${rest[@]}"} ;;
         alert-test|alert_test) cmd_alert_test ${rest[@]+"${rest[@]}"} ;;
+        mcp) cmd_mcp ${rest[@]+"${rest[@]}"} ;;
         *) die "unknown command: $cmd (see -h)" ;;
     esac
 }

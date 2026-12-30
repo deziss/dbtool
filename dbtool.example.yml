@@ -85,6 +85,15 @@ notify:
 # --------------------------------------------------------------------------
 #  Sources — what gets backed up
 # --------------------------------------------------------------------------
+# `dbtool mcp`: HTTP endpoint for AI hosts; off unless enabled (the key goes in env_file)
+mcp:
+  enabled: false
+  listen: 127.0.0.1                  # keep it on localhost, or put a TLS proxy in front
+  port: 8766
+  token_env: DBTOOL_MCP_KEY          # NAME of the variable in env_file holding the key (32+ characters)
+  token_file: ""                     # or a file holding only the key (mode 0600 or 0640)
+  writes: false                      # true: also backup_database and verify_backup (reads are always on)
+
 databases:
   # 0) A whole server: every database behind this URL is dumped, and one added
   #    later is picked up on the next run. Each becomes <name>_<db>.
